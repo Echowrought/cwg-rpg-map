@@ -1,0 +1,84 @@
+name: Sync map download to homepage
+
+on:
+  release:
+    types: [released, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.event_name == 'workflow_dispatch' || github.event.action == 'released' || github.event.changes.make_latest.to == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: homepage-map-release
+      queue: max
+    steps:
+      - name: Confirm Latest twice
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          get_latest() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
+              jq -ce '{tag: .tag_name, assets: [.assets[] | select(.state == "uploaded" and (.name | ascii_downcase | endswith(".w3x"))) | {name, url: .browser_download_url}] | sort_by(.name, .url)}'
+          }
+
+          first=$(get_latest)
+          sleep 30
+          second=$(get_latest)
+
+          first_tag=$(jq -er '.tag' <<< "$first")
+          second_tag=$(jq -er '.tag' <<< "$second")
+          printf 'Latest before wait: %s; after wait: %s; expected: %s\n' \
+            "$first_tag" "$second_tag" "${EXPECTED_TAG:-any}"
+
+          if [[ "$first" != "$second" ]]; then
+            echo 'Latest release or its map assets changed during the wait.' >&2
+            exit 1
+          fi
+          if [[ -n "$EXPECTED_TAG" && "$second_tag" != "$EXPECTED_TAG" ]]; then
+            echo 'The event release is not Latest.' >&2
+            exit 1
+          fi
+          if ! jq -e '.assets | length == 1' <<< "$second" > /dev/null; then
+            echo 'Latest must contain exactly one uploaded .w3x asset.' >&2
+            exit 1
+          fi
+
+          config=$(jq '{tag, name: .assets[0].name, url: .assets[0].url}' <<< "$second")
+          content=$(printf 'export default %s;\n' "$config" | base64 -w0)
+          printf 'content=%s\n' "$content" >> "$GITHUB_OUTPUT"
+
+      - name: Get homepage write token
+        id: homepage-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HOMEPAGE_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEPAGE_SYNC_APP_PRIVATE_KEY }}
+          owner: Echowrought
+          repositories: cwg2-homepage
+          permission-contents: write
+
+      - name: Update the homepage config
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.homepage-token.outputs.token }}
+          CONFIG_CONTENT: ${{ steps.release.outputs.content }}
+        run: |
+          path=repos/Echowrought/cwg2-homepage/contents/src/map-release.js
+          current=$(gh api "$path?ref=main")
+          if [[ "$(jq -r '.content | gsub("\n"; "")' <<< "$current")" == "$CONFIG_CONTENT" ]]; then
+            echo 'Homepage already has the confirmed map release.'
+            exit 0
+          fi
+
+          sha=$(jq -er '.sha' <<< "$current")
+          jq -n --arg content "$CONFIG_CONTENT" --arg sha "$sha" \
+            '{message: "Updates the map download release", branch: "main", content: $content, sha: $sha}' |
+            gh api --method PUT "$path" --input - --jq '.commit.html_url'
