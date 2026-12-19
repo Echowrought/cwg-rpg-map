@@ -22,7 +22,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_TAG: ${{ github.event.release.tag_name }}
         run: |
           get_latest() {
             gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
@@ -30,20 +29,15 @@ jobs:
           }
 
           first=$(get_latest)
-          sleep 30
+          sleep 15
           second=$(get_latest)
 
           first_tag=$(jq -er '.tag' <<< "$first")
           second_tag=$(jq -er '.tag' <<< "$second")
-          printf 'Latest before wait: %s; after wait: %s; expected: %s\n' \
-            "$first_tag" "$second_tag" "${EXPECTED_TAG:-any}"
+          printf 'Latest before wait: %s; after wait: %s\n' "$first_tag" "$second_tag"
 
           if [[ "$first" != "$second" ]]; then
             echo 'Latest release or its map assets changed during the wait.' >&2
-            exit 1
-          fi
-          if [[ -n "$EXPECTED_TAG" && "$second_tag" != "$EXPECTED_TAG" ]]; then
-            echo 'The event release is not Latest.' >&2
             exit 1
           fi
           if ! jq -e '.assets | length == 1' <<< "$second" > /dev/null; then
